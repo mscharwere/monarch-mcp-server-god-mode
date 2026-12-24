@@ -1,6 +1,7 @@
 """Monarch Money MCP Server - Main server implementation."""
 
 import os
+import sys
 import logging
 import asyncio
 from typing import Any, Dict, List, Optional, Union
@@ -22,8 +23,17 @@ from monarch_mcp_server.secure_session import secure_session
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Load environment variables
-load_dotenv()
+# Any of these options means HTTP mode. By prefix, so that "--http=1" or a lone "--port"
+# is refused there as a wrong setup, and does not start stdio without a word.
+HTTP_MODE = any(
+    option.startswith(("--http", "--port", "--key-file")) for option in sys.argv[1:]
+)
+
+# Load environment variables. Not in HTTP mode: load_dotenv() searches the parent folders
+# too, and a stray .env could supply a login or a version that nobody passed. (FastMCP
+# opens .env as well, but the call below passes every setting, so nothing there counts.)
+if not HTTP_MODE:
+    load_dotenv()
 
 # Initialize FastMCP server
 mcp = FastMCP("Monarch Money MCP Server")
@@ -2263,7 +2273,12 @@ def find_duplicate_transactions(
 
 
 def main():
-    """Main entry point for the server."""
+    """Main entry point for the server: stdio, or HTTP when started with --http."""
+    if HTTP_MODE:
+        from monarch_mcp_server.http_service import serve
+
+        sys.exit(serve(mcp, sys.argv[1:]))
+
     logger.info("Starting Monarch Money MCP Server...")
     try:
         mcp.run()
