@@ -12,8 +12,10 @@ import ctypes
 import functools
 import hmac
 import logging
+import math
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -120,27 +122,41 @@ def keep_logs_clean() -> None:
 
 
 _running: Dict[object, Tuple[str, float]] = {}  # tool name and start time, per call
+_stopping = threading.Event()  # set by Ctrl+C: from then on no tool may start
+
+
+class ServerStopping(Exception):
+    """The caller of a refused call gets this text."""
 
 
 def _in_thread(name: str, tool: Callable[..., Any]) -> Callable[..., Any]:
+    def run(**arguments: Any) -> Any:
+        # Asked here and not earlier: a call may have waited for a free thread.
+        if _stopping.is_set():
+            raise ServerStopping("the server is stopping. This call was not started")
+        this_call = object()
+        _running[this_call] = (name, time.monotonic())
+        try:
+            return tool(**arguments)
+        finally:
+            del _running[this_call]
+
     async def call(**arguments: Any) -> Any:
         started = time.monotonic()
-        this_call = object()
-        _running[this_call] = (name, started)
         outcome = "cancelled"
         try:
-            result = await anyio.to_thread.run_sync(
-                functools.partial(tool, **arguments)
-            )
+            result = await anyio.to_thread.run_sync(functools.partial(run, **arguments))
             # The tools catch their own errors and return them as text.
             failed = isinstance(result, str) and result.startswith(("Error", "\u274c"))
             outcome = "reported a problem" if failed else "returned"
             return result
+        except ServerStopping:
+            outcome = "not started (server stopping)"
+            raise
         except Exception as error:
             outcome = type(error).__name__
             raise
         finally:
-            del _running[this_call]
             took = (time.monotonic() - started) * 1000
             logger.info("tool %s: %s after %d ms", name, outcome, took)
 
@@ -253,15 +269,22 @@ def _force_exit() -> None:
 
 class _Server(uvicorn.Server):
     def handle_exit(self, sig: int, frame: Any) -> None:
-        """Ctrl+C: take no new requests, let running ones finish, then exit.
+        """Ctrl+C: start nothing new, let running calls finish, then exit.
 
         A tool call is a thread, so one that hangs cannot be cancelled and would
         keep the process alive. The timer ends the process if that happens.
         """
+        _stopping.set()
         self.should_exit = True
         timer = threading.Timer(STOP_SECONDS, _force_exit)
         timer.daemon = True
         timer.start()
+
+    async def shutdown(self, sockets: Optional[List[socket.socket]] = None) -> None:
+        # Calls that wait for a free thread all get one now, and are refused there.
+        # Otherwise they would wait behind calls that may never end.
+        anyio.to_thread.current_default_thread_limiter().total_tokens = math.inf
+        await super().shutdown(sockets)
 
 
 def serve(mcp: FastMCP, argv: List[str]) -> int:

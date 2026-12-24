@@ -105,10 +105,10 @@ class Service:
         result = self.rpc("tools/call", name=tool, arguments=arguments)["result"]
         return result["content"][0]["text"]
 
-    def wait_for_file(self, name):
+    def wait_for_files(self, pattern, count):
         deadline = time.monotonic() + 20
-        while not (self.home / name).exists():
-            assert time.monotonic() < deadline, f"no file {name}"
+        while len(list(self.home.glob(pattern))) < count:
+            assert time.monotonic() < deadline, f"fewer than {count} files {pattern}"
             time.sleep(0.02)
 
     def press_ctrl_c(self):
@@ -303,7 +303,7 @@ def test_health_is_the_version_and_nothing_else(service):
 def test_health_answers_while_tools_run_and_ctrl_c_lets_them_finish(tmp_path):
     with running(tmp_path) as service, ThreadPoolExecutor(1) as pool:
         call = pool.submit(service.call, "get_institutions")
-        service.wait_for_file("started")
+        service.wait_for_files("started.*", 1)
         begun = time.monotonic()
         assert service.request("GET", "/health", key=None)[0] == 200
         assert time.monotonic() - begun < 5
@@ -319,12 +319,39 @@ def test_health_answers_while_tools_run_and_ctrl_c_lets_them_finish(tmp_path):
         assert service.process.wait(timeout=10) == 0
 
 
+def test_a_call_that_has_not_started_is_refused_after_ctrl_c(tmp_path):
+    argument = SECRETS["argument"]
+    with running(tmp_path) as service, ThreadPoolExecutor(45) as pool:
+        busy = [pool.submit(service.call, "get_institutions") for _ in range(40)]
+        service.wait_for_files("started.*", 40)  # every thread is taken
+        update = {"transaction_id": argument}
+        waiting = [
+            pool.submit(service.call, "update_transaction", **update) for _ in range(5)
+        ]
+        time.sleep(1)  # let them reach the queue
+        assert not any(call.done() for call in waiting)
+
+        service.press_ctrl_c()
+        # They get their answer while all threads are still busy.
+        for call in waiting:
+            assert "server is stopping. This call was not started" in call.result(5)
+        assert not any(call.done() for call in busy)
+        (tmp_path / "release").touch()
+        assert all(fake.RESULT in call.result() for call in busy)
+        assert service.process.wait(timeout=10) == 0
+        output = service.read_output()
+    assert list(tmp_path.glob("sent.*")) == []
+    line = "tool update_transaction: not started (server stopping) after"
+    assert output.count(line) == 5
+    assert argument not in output
+
+
 @pytest.mark.parametrize("stuck_log", ["", "1"])
 def test_ctrl_c_ends_a_server_whose_tool_hangs(tmp_path, stuck_log):
     env = {"TEST_STUCK_LOG": stuck_log}
     with running(tmp_path, **env) as service, ThreadPoolExecutor(1) as pool:
         call = pool.submit(service.call, "get_institutions")
-        service.wait_for_file("started")
+        service.wait_for_files("started.*", 1)
         begun = time.monotonic()
         service.press_ctrl_c()
         assert service.process.wait(timeout=20) == 1

@@ -12,6 +12,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 import warnings
 from contextlib import contextmanager
 from pathlib import Path
@@ -45,10 +46,15 @@ class FakeMonarch:
         """Blocks until the test creates the file `release`."""
         if os.environ.get("TEST_STUCK_LOG"):
             logging.getLogger().handlers[0].acquire()
-        Path("started").touch()
+        Path(f"started.{uuid.uuid4().hex}").touch()
         while not Path("release").exists():
             time.sleep(0.02)
         return {"institutions": [RESULT]}
+
+    async def update_transaction(self, **fields):
+        """A write. Leaves a file for each one that is really sent."""
+        Path(f"sent.{uuid.uuid4().hex}").touch()
+        return {"updateTransaction": fields}
 
     async def get_transaction_details(self, transaction_id):
         """Everything that can go wrong at once, each with data in its text."""
