@@ -90,7 +90,8 @@ MCP_SERVICE_VERSION=<full commit id> python -m monarch_mcp_server.server --http 
 - The key file holds one key of at least 32 characters. Every request needs `Authorization: Bearer <key>`. Requests with a foreign `Host` or `Origin` are refused.
 - `GET /health` needs no key and returns only `{"version": "<commit id>"}`. It answers while tools run.
 - Tool calls run side by side (up to 40 at once). Replies start when the tool is done, so give the client a timeout longer than your slowest call.
-- Ctrl+C lets running calls finish, for at most 8 seconds.
+- Ctrl+C lets running calls finish, for at most 8 seconds. Then the server ends itself and logs the names of the calls it cut off. A write among them may be partly done, so read the data back before you repeat it.
+- In this mode no login, version or server setting is taken from a `.env` file.
 - Exit code 78 means the setup is wrong (options, key file or version) and a restart will not help.
 - Log lines hold the time, tool name, duration, HTTP status, exception type and the place in the code. They never hold keys, arguments, results or error text.
 

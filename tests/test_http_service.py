@@ -8,13 +8,16 @@ import http.client
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
@@ -316,8 +319,10 @@ def test_health_answers_while_tools_run_and_ctrl_c_lets_them_finish(tmp_path):
         assert service.process.wait(timeout=10) == 0
 
 
-def test_ctrl_c_ends_a_server_whose_tool_hangs(tmp_path):
-    with running(tmp_path) as service, ThreadPoolExecutor(1) as pool:
+@pytest.mark.parametrize("stuck_log", ["", "1"])
+def test_ctrl_c_ends_a_server_whose_tool_hangs(tmp_path, stuck_log):
+    env = {"TEST_STUCK_LOG": stuck_log}
+    with running(tmp_path, **env) as service, ThreadPoolExecutor(1) as pool:
         call = pool.submit(service.call, "get_institutions")
         service.wait_for_file("started")
         begun = time.monotonic()
@@ -325,6 +330,8 @@ def test_ctrl_c_ends_a_server_whose_tool_hangs(tmp_path):
         assert service.process.wait(timeout=20) == 1
         assert time.monotonic() - begun < 10
         assert call.exception() is not None
+        named = re.search(r"cut off: get_institutions \(\d+ s\)", service.read_output())
+        assert bool(named) != bool(stuck_log)
 
 
 # ------------------------------------------------------------------ exit codes
@@ -350,6 +357,10 @@ def run(home, *arguments, **env):
         ("--http --port 1 --key-file absent.txt", {}, "key file"),
         ("--http --port 1 --key-file key.txt", {"MCP_SERVICE_VERSION": ""}, "VERSION"),
         (f"--http --port 1 --key-file key.txt --key {KEY}", {}, "bad options"),
+        # Meant as HTTP mode, so it must not start stdio without a word.
+        ("--http=1 --port 1 --key-file key.txt", {}, "bad options"),
+        ("--port=1", {}, "bad options"),
+        ("--key-file key.txt", {}, "bad options"),
     ],
 )
 def test_wrong_setup_exits_78_and_names_it(tmp_path, arguments, env, named):
@@ -403,11 +414,40 @@ def test_unusable_version(tmp_path, monkeypatch, version):
         f"--http --port {KEY} --key-file key.txt",
         "--http --port 1 --key-file key.txt --host 0.0.0.0",
         "--http --port 1 --key key.txt",
+        "--http=1 --port 1 --key-file key.txt",
+        "--port 1 --key-file key.txt",
     ],
 )
 def test_bad_options(arguments):
     message = config_error(arguments)
     assert message == f"bad options. Expected: {http_service.USAGE}"
+
+
+@pytest.mark.parametrize("options", [[], ["--http", "--port", "1"]])
+def test_a_stray_env_file_supplies_nothing_in_http_mode(tmp_path, options):
+    # A copy of the package, so that the .env file above it is ours and not a real one.
+    package = Path(server.__file__).parent
+    shutil.copytree(package, tmp_path / "libraries" / package.name)
+    planted = "MCP_SERVICE_VERSION", "MONARCH_EMAIL", "MONARCH_PASSWORD"
+    # FastMCP opens .env by itself. What it finds there must not count either.
+    library = "FASTMCP_HOST=0.0.0.0\nFASTMCP_DEBUG=true\nFASTMCP_LOG_LEVEL=DEBUG\n"
+    lines = "".join(f"{name}=planted\n" for name in planted)
+    (tmp_path / ".env").write_text(lines + library)
+    (tmp_path / "start.py").write_text(
+        "import os, sys; sys.path.insert(0, 'libraries')\n"
+        "from monarch_mcp_server import server\n"
+        "assert 'libraries' in server.__file__\n"
+        "settings = server.mcp.settings\n"
+        "assert settings.host == '127.0.0.1'\n"
+        "assert (settings.debug, settings.log_level) == (False, 'INFO')\n"
+        f"print([os.environ.get(name) for name in {planted}])\n"
+    )
+    env = child_env(tmp_path)
+    for name in planted:
+        del env[name]
+    command = [sys.executable, "-I", "start.py", *options]
+    printed = subprocess.check_output(command, cwd=tmp_path, env=env, text=True)
+    assert printed.strip() == str([None] * 3 if options else ["planted"] * 3)
 
 
 def test_port_in_use_is_not_78(tmp_path):
@@ -466,6 +506,7 @@ def test_logs_hold_no_secret_and_no_account_data(tmp_path):
     assert [name for name, text in SECRETS.items() if text in output] == []
     # What is left still says what happened.
     assert "tool get_accounts: returned after" in output
+    assert "tool get_transaction_details: reported a problem after" in output
     assert "tool get_transactions: " not in output  # refused before the tool ran
     assert "uncaught RuntimeError in a thread" in output
     assert "ERROR some.library http_child.py:" in output
@@ -480,6 +521,65 @@ def test_the_log_test_can_fail(tmp_path):
     output = output_of_a_bad_day(tmp_path, TEST_RAW_LOGS="1")
     leaked = {name for name, text in SECRETS.items() if text in output}
     assert leaked >= {"login token", "exception text", "argument", "body"}
+
+
+@contextmanager
+def monarch_stand_in(answers):
+    """A local web server in Monarch's place. Gives each answer once, in order."""
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers["Content-Length"])
+            seen.append((self.headers["Authorization"], self.rfile.read(length)))
+            status, body = answers[len(seen) - 1]
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as web:
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        yield web.server_port, seen
+        web.shutdown()
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_logs_stay_clean_with_the_real_vendor_library(tmp_path, raw):
+    """Repeat of the log test without the fake client. Raw log lines must leak."""
+    argument = SECRETS["argument"]
+    details = "get_transaction_details", {"transaction_id": argument}
+    accounts = json.dumps({"data": {"accounts": [{"displayName": fake.RESULT}]}})
+    errors = json.dumps({"errors": [{"message": f"{fake.ERROR} {argument}"}]})
+    calls = [
+        (("get_accounts", {}), (200, accounts)),
+        (details, (200, errors)),
+        (details, (500, fake.ERROR)),
+        (details, (401, errors)),
+        (details, (200, f"not JSON: {fake.ERROR}")),
+    ]
+    with monarch_stand_in([answer for _, answer in calls]) as (port, seen):
+        env = {"TEST_STAND_IN": str(port), "NO_PROXY": "*"}
+        if raw:
+            env["TEST_RAW_LOGS"] = "1"
+        with running(tmp_path, **env) as service:
+            results = [service.call(tool, **given) for (tool, given), _ in calls]
+            output = service.read_output()
+    assert fake.RESULT in results[0]
+    assert all(result.startswith("Error") for result in results[1:])
+    assert len(seen) == len(calls)
+    assert all(fake.TOKEN in sent and body for sent, body in seen)
+    assert all(argument.encode() in body for _, body in seen[1:])
+    leaked = {name for name, text in SECRETS.items() if text in output}
+    if raw:
+        assert leaked >= {"tool result", "exception text", "argument"}
+    else:
+        assert leaked == set()
+        assert output.count("tool get_transaction_details: reported a problem") == 4
 
 
 # ------------------------------------------------- the real start command, stdio

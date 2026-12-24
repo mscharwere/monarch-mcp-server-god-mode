@@ -19,7 +19,7 @@ import threading
 import time
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Callable, List, NamedTuple, Optional
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import anyio.to_thread
 import uvicorn
@@ -119,20 +119,28 @@ def keep_logs_clean() -> None:
 # ------------------------------------------------------------------------- tools
 
 
+_running: Dict[object, Tuple[str, float]] = {}  # tool name and start time, per call
+
+
 def _in_thread(name: str, tool: Callable[..., Any]) -> Callable[..., Any]:
     async def call(**arguments: Any) -> Any:
         started = time.monotonic()
+        this_call = object()
+        _running[this_call] = (name, started)
         outcome = "cancelled"
         try:
             result = await anyio.to_thread.run_sync(
                 functools.partial(tool, **arguments)
             )
-            outcome = "returned"
+            # The tools catch their own errors and return them as text.
+            failed = isinstance(result, str) and result.startswith(("Error", "\u274c"))
+            outcome = "reported a problem" if failed else "returned"
             return result
         except Exception as error:
             outcome = type(error).__name__
             raise
         finally:
+            del _running[this_call]
             took = (time.monotonic() - started) * 1000
             logger.info("tool %s: %s after %d ms", name, outcome, took)
 
@@ -223,6 +231,26 @@ def build_app(mcp: FastMCP, config: Config) -> Callable[..., Any]:
 # ------------------------------------------------------------------------ server
 
 
+def _log_cut_off() -> None:
+    now = time.monotonic()
+    calls = [f"{name} ({now - since:.0f} s)" for name, since in list(_running.values())]
+    logger.error(
+        "forced exit %d s after Ctrl+C. Calls cut off: %s. "
+        "A write among them may be partly done",
+        STOP_SECONDS,
+        ", ".join(calls) or "none",
+    )
+
+
+def _force_exit() -> None:
+    """End the process and say which calls that cut off."""
+    # In its own thread: a log write that is stuck must not keep the process alive.
+    log = threading.Thread(target=_log_cut_off, daemon=True)
+    log.start()
+    log.join(timeout=1)
+    os._exit(1)
+
+
 class _Server(uvicorn.Server):
     def handle_exit(self, sig: int, frame: Any) -> None:
         """Ctrl+C: take no new requests, let running ones finish, then exit.
@@ -231,7 +259,7 @@ class _Server(uvicorn.Server):
         keep the process alive. The timer ends the process if that happens.
         """
         self.should_exit = True
-        timer = threading.Timer(STOP_SECONDS, os._exit, [1])
+        timer = threading.Timer(STOP_SECONDS, _force_exit)
         timer.daemon = True
         timer.start()
 

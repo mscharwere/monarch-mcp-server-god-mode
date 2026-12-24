@@ -4,3 +4,6 @@ gql>=4.0
 keyring>=24.0.0
 python-dotenv>=1.0.0
 pydantic>=2.0.0
+anyio>=4.10.0
+starlette>=0.47.3
+uvicorn>=0.35.0

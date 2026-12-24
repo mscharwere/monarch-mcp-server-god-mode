@@ -2,8 +2,9 @@
 
     python tests/http_child.py --http --port PORT --key-file FILE
 
-The keyring is conftest's in-memory one. The fake client never opens a connection,
-and any that is tried outside this computer fails.
+The keyring is conftest's in-memory one. The fake client never opens a connection.
+With TEST_STAND_IN=PORT the real vendor library is used instead, and talks to a stand-in
+that the test runs on that port. Anything outside this computer is refused either way.
 """
 
 import logging
@@ -16,6 +17,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import keyring
+from monarchmoney import MonarchMoneyEndpoints
 
 import monarch_mcp_server.secure_session as session
 from monarch_mcp_server import http_service, server
@@ -41,6 +43,8 @@ class FakeMonarch:
 
     async def get_institutions(self):
         """Blocks until the test creates the file `release`."""
+        if os.environ.get("TEST_STUCK_LOG"):
+            logging.getLogger().handlers[0].acquire()
         Path("started").touch()
         while not Path("release").exists():
             time.sleep(0.02)
@@ -79,7 +83,10 @@ def disk_full():
 
 
 def only_this_computer(event, args):
-    if event == "socket.connect" and args[1][0] not in ("127.0.0.1", "::1"):
+    # Both events: asyncio on Windows connects without "socket.connect", but not
+    # without looking up the name first.
+    host = {"socket.connect": lambda: args[1][0], "socket.getaddrinfo": lambda: args[0]}
+    if event in host and host[event]() not in ("127.0.0.1", "::1", "localhost", None):
         raise OSError("the tests do not use the network")
 
 
@@ -96,7 +103,10 @@ if __name__ == "__main__":
     import conftest  # noqa: F401  (importing it replaces the keyring)
 
     sys.addaudithook(only_this_computer)
-    session.MonarchMoney = FakeMonarch
+    if port := os.environ.get("TEST_STAND_IN"):
+        MonarchMoneyEndpoints.BASE_URL = f"http://127.0.0.1:{int(port)}"
+    else:
+        session.MonarchMoney = FakeMonarch
     keyring.set_password(session.KEYRING_SERVICE, session.KEYRING_USERNAME, TOKEN)
     clean, http_service.keep_logs_clean = http_service.keep_logs_clean, log_everything
     server.main()
