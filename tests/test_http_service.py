@@ -17,7 +17,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
+import httpx
 import pytest
+from mcp.client.session import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 
 from monarch_mcp_server import http_service, server
 from tests import http_child as fake
@@ -245,13 +248,32 @@ def test_only_post_mcp_is_served(service):
     assert service.request("POST", "/health")[0] == 404
 
 
-async def test_same_tools_as_stdio(service):
-    expected = [
+async def all_tools():
+    """What stdio and HTTP must both list, schemas and descriptions included."""
+    tools = [
         tool.model_dump(mode="json", by_alias=True, exclude_none=True)
         for tool in await server.mcp.list_tools()
     ]
-    assert len(expected) == 38
-    assert service.rpc("tools/list")["result"]["tools"] == expected
+    assert len(tools) == 38
+    return tools
+
+
+async def test_lists_all_tools(service):
+    assert service.rpc("tools/list")["result"]["tools"] == await all_tools()
+
+
+async def test_a_real_client_can_use_it(service):
+    url = f"http://127.0.0.1:{service.port}/mcp"
+    headers = {"Authorization": f"Bearer {KEY}"}
+    async with (
+        httpx.AsyncClient(headers=headers) as http_client,
+        streamable_http_client(url, http_client=http_client) as (read, write, _),
+        ClientSession(read, write) as session,
+    ):
+        await session.initialize()
+        assert len((await session.list_tools()).tools) == 38
+        result = await session.call_tool("get_accounts", {})
+        assert fake.RESULT in result.content[0].text
 
 
 def test_a_tool_returns_its_result(service):
@@ -508,7 +530,7 @@ async def test_stdio_is_still_the_default(tmp_path):
         process.stdin.flush()
         json.loads(process.stdout.readline())
         tools = json.loads(process.stdout.readline())["result"]["tools"]
-    assert [t["name"] for t in tools] == [t.name for t in await server.mcp.list_tools()]
+    assert tools == await all_tools()
 
 
 async def test_no_tool_blocks_the_others():
