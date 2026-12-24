@@ -1,6 +1,7 @@
 """Monarch Money MCP Server - Main server implementation."""
 
 import os
+import sys
 import logging
 import asyncio
 from typing import Any, Dict, List, Optional, Union
@@ -2263,7 +2264,12 @@ def find_duplicate_transactions(
 
 
 def main():
-    """Main entry point for the server."""
+    """Main entry point for the server: stdio, or HTTP when started with --http."""
+    if "--http" in sys.argv[1:]:
+        from monarch_mcp_server.http_service import serve
+
+        sys.exit(serve(mcp, sys.argv[1:]))
+
     logger.info("Starting Monarch Money MCP Server...")
     try:
         mcp.run()

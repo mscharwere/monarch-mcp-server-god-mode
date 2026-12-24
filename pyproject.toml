@@ -47,6 +47,15 @@ Issues = "https://github.com/robcerda/monarch-mcp-server/issues"
 [project.scripts]
 monarch-mcp-server = "monarch_mcp_server.server:main"
 
+[tool.uv]
+# uv.lock does not cover the tools that build a package from source. These do:
+# this package, and monarchmoneycommunity (installed from git).
+build-constraint-dependencies = [
+    "setuptools==84.2.1",
+    "wheel==0.48.0",
+    "packaging==25.0",
+]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
